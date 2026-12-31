@@ -1,0 +1,71 @@
+{
+  "kernel": "MinT with identity covariance, 4 nodes x 130 rolling origins",
+  "arima_max_abs_error": 5.115907697472721e-13,
+  "calls_per_run": 20000,
+  "warmup_runs": 1,
+  "host": "macOS-27.3.1-arm64-arm-64bit",
+  "cpu": "Apple M5 Max",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+  "python": "3.12.14",
+  "numpy": "2.6.0",
+  "scipy": "1.18.1",
+  "runs_ns": {
+    "rust": [
+      6124542,
+      7344291,
+      6048292,
+      5342750,
+      6848959,
+      6797000,
+      5352500,
+      6130584,
+      7337208
+    ],
+    "clang": [
+      7610000,
+      8576000,
+      8253000,
+      7869000,
+      9103000,
+      8115000,
+      8073000,
+      9134000,
+      7922000
+    ],
+    "numpy": [
+      23074166,
+      23179583,
+      24647625,
+      21856292,
+      21853916,
+      22247000,
+      22314583,
+      24270291,
+      23035542
+    ]
+  },
+  "median_ns": {
+    "rust": 6130584,
+    "clang": 8115000,
+    "numpy": 23035542
+  },
+  "rust_speedup": {
+    "numpy": 3.757479222207868,
+    "clang": 1.3236911850486022
+  },
+  "checksums": {
+    "rust": {
+      "sum": 218825.0,
+      "sha256_quarter_units": "0a612c655adacc59379479efb3ad15a750d57080adfa862a950f51f38e51a65e"
+    },
+    "clang": {
+      "sum": 218825.0,
+      "sha256_quarter_units": "0a612c655adacc59379479efb3ad15a750d57080adfa862a950f51f38e51a65e"
+    },
+    "numpy": {
+      "sum": 218825.0,
+      "sha256_quarter_units": "0a612c655adacc59379479efb3ad15a750d57080adfa862a950f51f38e51a65e"
+    }
+  }
+}

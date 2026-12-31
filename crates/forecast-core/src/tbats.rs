@@ -1,5 +1,5 @@
 //! Trigonometric innovations state space models (De Livera, Hyndman & Snyder, 2011).
-use crate::{minimize, Result};
+use crate::{Result, minimize};
 use std::f64::consts::TAU;
 
 #[derive(Clone, Debug)]
@@ -490,11 +490,11 @@ pub fn tbats_with_limit(y: &[f64], periods: &[f64], limit: usize) -> Result<Tbat
                 groups.push((period, k));
                 let model = data.fit(&groups, Trend::Linear, lambda, (0, 0), false);
                 groups.pop();
-                if let Some(m) = model {
-                    if m.aic < score {
-                        chosen = k;
-                        score = m.aic
-                    }
+                if let Some(m) = model
+                    && m.aic < score
+                {
+                    chosen = k;
+                    score = m.aic
                 }
             }
             if chosen != 0 {
@@ -507,13 +507,12 @@ pub fn tbats_with_limit(y: &[f64], periods: &[f64], limit: usize) -> Result<Tbat
         }
         for structure in structures {
             for trend in [Trend::None, Trend::Linear, Trend::Damped] {
-                if let Some(m) = data.fit(&structure, trend, lambda, (0, 0), true) {
-                    if best
+                if let Some(m) = data.fit(&structure, trend, lambda, (0, 0), true)
+                    && best
                         .as_ref()
                         .is_none_or(|(b, _): &(Tbats, Trend)| m.aic < b.aic)
-                    {
-                        best = Some((m, trend))
-                    }
+                {
+                    best = Some((m, trend))
                 }
             }
         }
@@ -522,20 +521,20 @@ pub fn tbats_with_limit(y: &[f64], periods: &[f64], limit: usize) -> Result<Tbat
     let mut candidates = vec![];
     for a in 0..=2 {
         for b in 0..=2 {
-            if a + b > 0 {
-                if let Some(m) = data.fit(&best.harmonics, trend, best.lambda, (a, b), false) {
-                    candidates.push((m.aic, (a, b)));
-                }
+            if a + b > 0
+                && let Some(m) = data.fit(&best.harmonics, trend, best.lambda, (a, b), false)
+            {
+                candidates.push((m.aic, (a, b)));
             }
         }
     }
     candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let lambda = best.lambda;
     for (_, order) in candidates.into_iter().take(3) {
-        if let Some(m) = data.fit(&best.harmonics, trend, lambda, order, true) {
-            if m.aic < best.aic {
-                best = m
-            }
+        if let Some(m) = data.fit(&best.harmonics, trend, lambda, order, true)
+            && m.aic < best.aic
+        {
+            best = m
         }
     }
     Ok(best)

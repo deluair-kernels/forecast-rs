@@ -64,6 +64,35 @@ impl Arima {
             })
             .collect()
     }
+    /// Gaussian limits conditional on fitted coefficients, using an infinite past.
+    pub fn intervals(&self, h: usize, future: &[Vec<f64>], z: f64) -> Result<Vec<(f64, f64)>> {
+        if !z.is_finite() || z <= 0. {
+            return Err("invalid critical value");
+        }
+        Ok(self
+            .forecast(h, future)?
+            .into_iter()
+            .zip(self.standard_errors(h))
+            .map(|(v, s)| (v - z * s, v + z * s))
+            .collect())
+    }
+    pub fn bootstrap(
+        &self,
+        h: usize,
+        future: &[Vec<f64>],
+        level: f64,
+        draws: usize,
+        seed: u64,
+    ) -> Result<Vec<(f64, f64)>> {
+        crate::bootstrap(
+            &self.forecast(h, future)?,
+            &self.impulse_response(h),
+            &self.residuals,
+            level,
+            draws,
+            seed,
+        )
+    }
     pub fn forecast(&self, h: usize, future: &[Vec<f64>]) -> Result<Vec<f64>> {
         validate_x(future, h, self.coefficients.len())?;
         let mut y = self.history.clone();
@@ -171,38 +200,91 @@ fn regress(data: &mut [Vec<f64>], r: &mut [f64], beta: &mut [f64]) -> Option<()>
 }
 
 // Reflection coefficients parameterize stable AR and invertible MA factors.
-fn factor(x: &[f64], m: usize) -> Vec<f64> {
-    let mut p = vec![0.; m * x.len() + 1];
+fn factor(x: &[f64]) -> [f64; 6] {
+    // The search caps ordinary orders at five and seasonal orders at two.
+    let mut p = [0.; 6];
     p[0] = 1.;
     for (j, v) in x.iter().enumerate() {
         let rho = v.tanh() * 0.999;
-        let n = (j + 1) * m;
+        let n = j + 1;
         for i in 1..=j.div_ceil(2) {
-            let (a, b) = (p[i * m], p[n - i * m]);
-            p[i * m] = a - rho * b;
-            p[n - i * m] = b - rho * a;
+            let (a, b) = (p[i], p[n - i]);
+            p[i] = a - rho * b;
+            p[n - i] = b - rho * a;
         }
         p[n] = -rho;
     }
     p
 }
-fn polynomials(x: &[f64], [p, q, b, _]: [usize; 4], m: usize) -> (Vec<f64>, Vec<f64>) {
-    (
-        convolution(&factor(&x[..p], 1), &factor(&x[p + q..p + q + b], m)),
-        convolution(&factor(&x[p..p + q], 1), &factor(&x[p + q + b..], m)),
-    )
+// Schur step-down on P(1.01 B) checks the root margin without a dense
+// companion matrix. Seasonal factors are polynomials in B^period.
+fn root_margin(x: &[f64], period: usize) -> bool {
+    let mut a = factor(x);
+    for (i, v) in a.iter_mut().enumerate().take(x.len() + 1).skip(1) {
+        if *v != 0. {
+            *v *= 1.01_f64.powf((period * i) as f64);
+        }
+    }
+    for k in (1..=x.len()).rev() {
+        let reflection = a[k];
+        if !reflection.is_finite() || reflection.abs() >= 1. {
+            return false;
+        }
+        let old = a;
+        for i in 1..k {
+            a[i] = (old[i] - reflection * old[k - i]) / (1. - reflection * reflection);
+        }
+    }
+    true
+}
+fn product(ordinary: &[f64], seasonal: &[f64], m: usize, out: &mut [f64]) {
+    let a = factor(ordinary);
+    let b = factor(seasonal);
+    // Ordinary order is smaller than m whenever seasonal terms are present.
+    for (j, &v) in b[..=seasonal.len()].iter().enumerate() {
+        for (i, &u) in a[..=ordinary.len()].iter().enumerate() {
+            out[j * m + i] = v * u;
+        }
+    }
+}
+fn lags(p: usize, b: usize, m: usize) -> Vec<usize> {
+    (0..=b)
+        .flat_map(|j| (0..=p).map(move |i| j * m + i))
+        .skip(1)
+        .collect()
 }
 
+struct Workspace {
+    matrix: Vec<Vec<f64>>,
+    psi: Vec<f64>,
+    gamma: Vec<f64>,
+    a: Vec<f64>,
+}
+impl Workspace {
+    fn new(k: usize, q: usize, n: usize) -> Self {
+        Self {
+            matrix: vec![vec![0.; k + 1]; k],
+            psi: Vec::with_capacity(q),
+            gamma: Vec::with_capacity(n),
+            a: vec![1.; n],
+        }
+    }
+}
 // Solve the inhomogeneous Yule-Walker system for stationary ARMA covariance.
-fn covariance(ar: &[f64], ma: &[f64], n: usize) -> Option<Vec<f64>> {
+fn covariance(ar: &[f64], ma: &[f64], n: usize, work: &mut Workspace) -> Option<()> {
     let k = ar.len();
-    let psi = response(ar, ma, ma.len());
-    let mut matrix = vec![vec![0.; k + 1]; k];
+    let psi = &mut work.psi;
+    psi.clear();
+    for &v in ma {
+        psi.push(v - lag(ar, psi));
+    }
+    let matrix = &mut work.matrix;
     for (i, row) in matrix.iter_mut().enumerate() {
+        row.fill(0.);
         for (j, v) in ar.iter().enumerate() {
             row[i.abs_diff(j)] += v;
         }
-        row[k] = dot(ma.get(i..).unwrap_or_default(), &psi);
+        row[k] = dot(ma.get(i..).unwrap_or_default(), psi);
     }
     for i in 0..k {
         let pivot = (i..k).max_by(|&a, &b| matrix[a][i].abs().total_cmp(&matrix[b][i].abs()))?;
@@ -223,11 +305,13 @@ fn covariance(ar: &[f64], ma: &[f64], n: usize) -> Option<Vec<f64>> {
             }
         }
     }
-    let mut gamma: Vec<_> = matrix.iter().map(|row| row[k]).collect();
+    let gamma = &mut work.gamma;
+    gamma.clear();
+    gamma.extend(matrix.iter().map(|row| row[k]));
     for i in k..n {
-        gamma.push(dot(ma.get(i..).unwrap_or_default(), &psi) - lag(ar, &gamma));
+        gamma.push(dot(ma.get(i..).unwrap_or_default(), psi) - lag(ar, gamma));
     }
-    Some(gamma)
+    Some(())
 }
 
 // Durbin-Levinson innovations with optional continuation at conditional means.
@@ -237,11 +321,13 @@ fn whiten(
     ar: &[f64],
     ma: &[f64],
     initial: &mut [f64],
+    work: &mut Workspace,
 ) -> Option<f64> {
     let n = src[0].len();
     let end = n + initial.len();
-    let gamma = covariance(ar, ma, end)?;
-    let mut a = vec![1.; end];
+    covariance(ar, ma, end, work)?;
+    let gamma = &work.gamma;
+    let a = &mut work.a;
     let mut v = gamma[0];
     let mut logdet = 0.;
     for t in 0..end {
@@ -296,37 +382,35 @@ fn fit(data: &[Vec<f64>], m: usize, order: [usize; 4], constant: bool, exact: bo
     let mut z = src.clone();
     let mut beta = vec![0.; cols];
     let mut r = vec![0.; cols * (cols + 1)];
+    let [p, q, b, c] = order;
+    let mut ar = vec![0.; 1 + p + b * m];
+    let mut ma = vec![0.; 1 + q + c * m];
+    let ar_lags = lags(p, b, m);
+    let ma_lags = lags(q, c, m);
+    let mut work = exact.then(|| Workspace::new(ar.len(), ma.len(), n));
     let mut eval = |x: &[f64]| {
-        let (ar, ma) = polynomials(x, order, m);
-        let det = if exact {
-            let Some(value) = whiten(&src, &mut z, &ar, &ma, &mut []) else {
+        product(&x[..p], &x[p + q..p + q + b], m, &mut ar);
+        product(&x[p..p + q], &x[p + q + b..], m, &mut ma);
+        let det = if let Some(work) = work.as_mut() {
+            let Some(value) = whiten(&src, &mut z, &ar, &ma, &mut [], work) else {
                 return f64::INFINITY;
             };
             value
         } else {
-            let sparse = |a: &[f64]| {
-                a.iter()
-                    .enumerate()
-                    .skip(1)
-                    .filter_map(|(i, &v)| if v != 0. { Some((i, v)) } else { None })
-                    .collect::<Vec<_>>()
-            };
-            let ar = sparse(&ar);
-            let ma = sparse(&ma);
             for (y, w) in src.iter().zip(&mut z) {
                 for t in 0..n {
                     let mut e = y[t];
-                    for &(i, a) in &ar {
+                    for &i in &ar_lags {
                         if i > t {
                             break;
                         }
-                        e += a * y[t - i];
+                        e += ar[i] * y[t - i];
                     }
-                    for &(i, b) in &ma {
+                    for &i in &ma_lags {
                         if i > t {
                             break;
                         }
-                        e -= b * w[t - i];
+                        e -= ma[i] * w[t - i];
                     }
                     w[t] = e;
                 }
@@ -352,10 +436,15 @@ fn fit(data: &[Vec<f64>], m: usize, order: [usize; 4], constant: bool, exact: bo
         minimize(&vec![0.; dim], &vec![0.18; dim], 100 * dim, &mut eval)
     };
     let aicc = eval(&params);
-    if !aicc.is_finite() {
+    if !aicc.is_finite()
+        || !root_margin(&params[..p], 1)
+        || !root_margin(&params[p..p + q], 1)
+        || !root_margin(&params[p + q..p + q + b], m)
+        || !root_margin(&params[p + q + b..], m)
+    {
         return None;
     }
-    let (ar, ma) = polynomials(&params, order, m);
+
     let residuals = z.pop()?;
     let sigma2 = dot(&residuals, &residuals) / (n - k + 1) as f64;
     Some(Fit {
@@ -508,6 +597,11 @@ pub fn auto_arima(y: &[f64], period: usize, x: &[Vec<f64>]) -> Result<Arima> {
             &model.ar,
             &model.ma,
             &mut initial,
+            &mut Workspace::new(
+                model.ar.len(),
+                model.ma.len(),
+                errors.len() + model.ma.len().max(model.ar.len()),
+            ),
         )
         .ok_or("singular innovation covariance")?;
     }

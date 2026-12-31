@@ -1,0 +1,6 @@
+[package]
+name = "forecast-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/deluair/forecast-rs"

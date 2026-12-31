@@ -1,6 +1,6 @@
 //! Innovations state-space exponential smoothing. Parameters and normalized
 //! initial states are fitted jointly by concentrated Gaussian likelihood.
-use crate::{minimize, Result};
+use crate::{Result, minimize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -426,6 +426,9 @@ fn initial(y: &[f64], m: usize, spec: Spec) -> (Vec<f64>, Vec<f64>) {
 
 /// Fit a specified model. Seasonality requires at least two complete periods.
 pub fn fit_ets(y: &[f64], period: usize, spec: Spec) -> Result<Ets> {
+    if period == 0 {
+        return Err("expected positive period");
+    }
     if y.len() < 5 || !y.iter().all(|v| v.is_finite()) {
         return Err("ETS needs at least five finite observations");
     }
@@ -502,10 +505,9 @@ pub fn auto_ets(y: &[f64], period: usize) -> Result<Ets> {
                         trend,
                         season,
                     },
-                ) {
-                    if best.as_ref().is_none_or(|old| model.aicc < old.aicc) {
-                        best = Some(model)
-                    }
+                ) && best.as_ref().is_none_or(|old| model.aicc < old.aicc)
+                {
+                    best = Some(model)
                 }
             }
         }
