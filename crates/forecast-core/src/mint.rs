@@ -1,4 +1,5 @@
 use crate::Result;
+use nalgebra::DMatrix;
 
 #[derive(Clone, Copy)]
 pub enum Covariance {
@@ -75,28 +76,6 @@ pub fn covariance(errors: &[Vec<f64>], method: Covariance) -> Result<Vec<Vec<f64
     }
     Ok(w)
 }
-fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<Vec<f64>>) -> Result<Vec<Vec<f64>>> {
-    let n = a.len();
-    for i in 0..n {
-        for j in 0..=i {
-            let s = a[i][j] - (0..j).map(|k| a[i][k] * a[j][k]).sum::<f64>();
-            if i == j && (!s.is_finite() || s <= a[i][i].abs() * f64::EPSILON * n as f64) {
-                return Err("singular or indefinite matrix");
-            }
-            a[i][j] = if i == j { s.sqrt() } else { s / a[j][j] };
-        }
-    }
-    for col in 0..b[0].len() {
-        for i in 0..n {
-            b[i][col] = (b[i][col] - (0..i).map(|j| a[i][j] * b[j][col]).sum::<f64>()) / a[i][i];
-        }
-        for i in (0..n).rev() {
-            b[i][col] =
-                (b[i][col] - (i + 1..n).map(|j| a[j][i] * b[j][col]).sum::<f64>()) / a[i][i];
-        }
-    }
-    Ok(b)
-}
 pub struct Mint {
     matrix: Vec<Vec<f64>>,
 }
@@ -115,24 +94,40 @@ impl Mint {
                 }
             }
         }
-        let ws = solve(w.to_vec(), s.to_vec())?;
-        let rhs: Vec<Vec<_>> = (0..k).map(|i| ws.iter().map(|r| r[i]).collect()).collect();
-        let normal = rhs
-            .iter()
-            .map(|r| {
-                (0..k)
-                    .map(|j| r.iter().zip(s).map(|(a, b)| a * b[j]).sum())
-                    .collect()
-            })
-            .collect();
-        let g = solve(normal, rhs)?;
-        let matrix = s
-            .iter()
-            .map(|r| {
-                (0..m)
-                    .map(|j| r.iter().zip(&g).map(|(a, b)| a * b[j]).sum())
-                    .collect()
-            })
+        // Whiten once, then project in a thin orthonormal basis. This
+        // avoids squaring the condition number and handles aliased columns.
+        let w = DMatrix::from_fn(m, m, |i, j| w[i][j]);
+        let l = w.cholesky().ok_or("W must be positive definite")?.l();
+        let mut a = l
+            .solve_lower_triangular(&DMatrix::from_fn(m, k, |i, j| s[i][j]))
+            .ok_or("singular whitening transform")?;
+        for mut col in a.column_iter_mut() {
+            let scale = col.amax();
+            if !scale.is_finite() {
+                return Err("whitening overflow");
+            }
+            if scale > 0. {
+                col /= scale;
+            }
+        }
+        let svd = a.svd(true, false);
+        let rank = svd.rank(f64::EPSILON * m as f64 * svd.singular_values.max());
+        if rank == 0 {
+            return Err("zero rank summing matrix");
+        }
+        let u = svd.u.unwrap();
+        let q = u.columns(0, rank);
+        let dual = l
+            .transpose()
+            .solve_upper_triangular(&q)
+            .ok_or("singular whitening transform")?;
+        let projection = (&l * q) * dual.transpose();
+        if !projection.iter().all(|v| v.is_finite()) {
+            return Err("projection overflow");
+        }
+        let matrix = projection
+            .row_iter()
+            .map(|row| row.iter().copied().collect())
             .collect();
         Ok(Self { matrix })
     }
@@ -151,10 +146,13 @@ impl Mint {
         }
         let h = base.len() / m;
         for (row, dst) in self.matrix.iter().zip(out.chunks_exact_mut(h)) {
-            dst.fill(0.);
-            for (&a, src) in row.iter().zip(base.chunks_exact(h)) {
-                for (y, x) in dst.iter_mut().zip(src) {
-                    *y += a * x;
+            for (block, tile) in dst.chunks_mut(1024).enumerate() {
+                let start = block * 1024;
+                tile.fill(0.);
+                for (&a, src) in row.iter().zip(base.chunks_exact(h)) {
+                    for (y, x) in tile.iter_mut().zip(&src[start..]) {
+                        *y += a * x;
+                    }
                 }
             }
         }

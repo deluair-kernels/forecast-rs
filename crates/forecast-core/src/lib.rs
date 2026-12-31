@@ -107,6 +107,14 @@ pub fn bootstrap(
     {
         return Err("invalid bootstrap inputs");
     }
+    h.checked_mul(draws)
+        .filter(|&n| n <= isize::MAX as usize / 8)
+        .ok_or("bootstrap size overflow")?;
+    let end = impulse[..h]
+        .iter()
+        .rposition(|&v| v != 0.)
+        .map_or(0, |i| i + 1);
+    let impulse = &impulse[..end];
     let mean = residuals.iter().sum::<f64>() / residuals.len() as f64;
     let mut e = vec![0.; h];
     let mut samples = vec![vec![0.; draws]; h];
@@ -125,17 +133,29 @@ pub fn bootstrap(
                     .sum::<f64>();
         }
     }
-    let k = ((1. - level) * 0.5 * draws as f64) as usize;
+    if samples.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("bootstrap overflow");
+    }
+    let k = (((1. - level) * 0.5 * draws as f64) as usize).min((draws - 1) / 2);
     Ok(samples
         .iter_mut()
         .map(|s| {
-            s.sort_unstable_by(f64::total_cmp);
-            (s[k], s[draws - 1 - k])
+            let (_, &mut lo, right) = s.select_nth_unstable_by(k, f64::total_cmp);
+            let hi = if 2 * k + 1 == draws {
+                lo
+            } else {
+                *right
+                    .select_nth_unstable_by(draws - 2 * k - 2, f64::total_cmp)
+                    .1
+            };
+            (lo, hi)
         })
         .collect())
 }
 pub mod arima;
 pub mod ets;
+pub mod inference;
+pub mod input;
 pub mod mint;
 pub mod prophet;
 pub mod stl;

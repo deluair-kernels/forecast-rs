@@ -214,6 +214,9 @@ impl Ets {
     }
 
     pub fn forecast(&self, h: usize) -> Result<Vec<f64>> {
+        if h == 0 {
+            return Err("empty horizon");
+        }
         let mut model = self.projection_state();
         let mut out = Vec::with_capacity(h);
         for _ in 0..h {
@@ -291,6 +294,9 @@ impl Ets {
         }
         let center = self.residuals.iter().sum::<f64>() / self.residuals.len() as f64;
         let mut samples = vec![0.; h.checked_mul(paths).ok_or("interval size overflow")?];
+        if h == 0 {
+            return Err("empty horizon");
+        }
         let mut model = self.projection_state();
         let mut accepted = 0;
         'trial: for _ in 0..paths.saturating_mul(10) {
@@ -487,7 +493,7 @@ pub fn fit_ets(y: &[f64], period: usize, spec: Spec) -> Result<Ets> {
 
 /// Compare all applicable error, trend, damping and seasonal combinations by AICc.
 pub fn auto_ets(y: &[f64], period: usize) -> Result<Ets> {
-    let mut best: Option<Ets> = None;
+    let mut specs = Vec::new();
     for error in [Error::Additive, Error::Multiplicative] {
         for trend in [
             Trend::None,
@@ -497,20 +503,139 @@ pub fn auto_ets(y: &[f64], period: usize) -> Result<Ets> {
             Trend::DampedMultiplicative,
         ] {
             for season in [Season::None, Season::Additive, Season::Multiplicative] {
-                if let Ok(model) = fit_ets(
-                    y,
-                    period,
-                    Spec {
-                        error,
-                        trend,
-                        season,
-                    },
-                ) && best.as_ref().is_none_or(|old| model.aicc < old.aicc)
-                {
-                    best = Some(model)
-                }
+                specs.push(Spec {
+                    error,
+                    trend,
+                    season,
+                });
             }
         }
     }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(6);
+    let best = std::thread::scope(|scope| {
+        let jobs: Vec<_> = specs
+            .chunks(specs.len().div_ceil(workers))
+            .map(|batch| {
+                scope.spawn(move || {
+                    batch
+                        .iter()
+                        .filter_map(|&spec| fit_ets(y, period, spec).ok())
+                        .min_by(|a, b| a.aicc.total_cmp(&b.aicc))
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .filter_map(|job| job.join().unwrap())
+            .min_by(|a, b| a.aicc.total_cmp(&b.aicc))
+    });
     best.ok_or("no estimable ETS model")
+}
+
+/// Score a grid of damped Holt models by one-step squared error. A panel
+/// contains contiguous series of equal length. Parameters are (alpha,
+/// beta_star, phi), so the innovation coefficient on slope is alpha*beta_star.
+/// Each series starts at its first observation with a zero slope.
+pub fn holt_grid(
+    panel: &[f64],
+    n: usize,
+    grid: &[[f64; 3]],
+    scores: &mut [f64],
+    workers: usize,
+) -> Result<()> {
+    if n < 2
+        || panel.is_empty()
+        || !panel.len().is_multiple_of(n)
+        || grid.is_empty()
+        || (panel.len() / n).checked_mul(grid.len()) != Some(scores.len())
+        || workers == 0
+        || grid.iter().flatten().any(|v| !(0.0..=1.).contains(v))
+    {
+        return Err("invalid Holt grid or panel dimensions");
+    }
+    // Split at parameter tiles so that a worker can take part of a
+    // series when the panel width isn't divisible by the thread count.
+    const LANES: usize = 16;
+    let tiles = grid.len().div_ceil(LANES);
+    let tasks = tiles * (panel.len() / n);
+    let chunk = tasks.div_ceil(workers.min(tasks));
+    let offset = |task: usize| (task / tiles) * grid.len() + (task % tiles) * LANES;
+    let score = |first: usize, mut dst: &mut [f64]| {
+        for task in first..(first + chunk).min(tasks) {
+            let start = (task / tiles) * n;
+            let y = &panel[start..start + n];
+            let k = (task % tiles) * LANES;
+            let params = &grid[k..(k + LANES).min(grid.len())];
+            let mut gain = [0.; LANES];
+            let mut beta = [0.; LANES];
+            let mut phi = [0.; LANES];
+            for (j, &[a, b, p]) in params.iter().enumerate() {
+                beta[j] = p * a * b;
+                gain[j] = a + beta[j];
+                phi[j] = p;
+            }
+            // Carry the next forecast and damped slope instead of
+            // rebuilding the prior from the level on every iteration.
+            let mut pred = [y[0]; LANES];
+            let mut trend = [0.; LANES];
+            let mut ss = [0.; LANES];
+            for &value in &y[1..] {
+                for j in 0..LANES {
+                    let e = value - pred[j];
+                    let drift = phi[j] * trend[j];
+                    pred[j] = gain[j].mul_add(e, pred[j] + drift);
+                    trend[j] = beta[j].mul_add(e, drift);
+                    ss[j] = e.mul_add(e, ss[j]);
+                }
+            }
+            let (loss, rest) = dst.split_at_mut(params.len());
+            loss.copy_from_slice(&ss[..params.len()]);
+            dst = rest;
+        }
+    };
+    std::thread::scope(|scope| {
+        let mut rest = &mut *scores;
+        for first in (0..tasks).step_by(chunk) {
+            if first + chunk >= tasks {
+                score(first, rest);
+                break;
+            }
+            let (dst, tail) = rest.split_at_mut(offset(first + chunk) - offset(first));
+            scope.spawn(move || score(first, dst));
+            rest = tail;
+        }
+    });
+    // Every input contributes to an SSE, so NaN/Inf propagate to this check.
+    if !scores.iter().all(|x| x.is_finite()) {
+        return Err("Holt score overflow");
+    }
+    Ok(())
+}
+
+/// Rolling one-step predictions for the selected grid parameter triple.
+/// The first output predicts y[1] using y[0].
+pub fn holt_rolling(y: &[f64], [alpha, beta_star, phi]: [f64; 3]) -> Result<Vec<f64>> {
+    if y.len() < 2
+        || y.iter().any(|v| !v.is_finite())
+        || [alpha, beta_star, phi]
+            .iter()
+            .any(|v| !(0.0..=1.).contains(v))
+    {
+        return Err("invalid Holt observations or parameters");
+    }
+    let (mut level, mut slope) = (y[0], 0.);
+    let mut predictions = Vec::with_capacity(y.len() - 1);
+    for &value in &y[1..] {
+        let trend = phi * slope;
+        let pred = level + trend;
+        if !pred.is_finite() {
+            return Err("Holt prediction overflow");
+        }
+        predictions.push(pred);
+        let e = value - pred;
+        level = pred + alpha * e;
+        slope = trend + alpha * beta_star * e;
+    }
+    Ok(predictions)
 }

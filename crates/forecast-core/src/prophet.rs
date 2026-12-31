@@ -61,10 +61,18 @@ fn design(
         );
     }
     for &(period, order) in &spec.seasons {
-        if !period.is_finite() || order == 0 || order > n / 2 || period <= 2. * order as f64 {
-            return Err("invalid Fourier period or order at or beyond Nyquist");
+        if !period.is_finite() || order == 0 || order > n / 2 || period < 2. * order as f64 {
+            return Err("invalid Fourier period or order beyond Nyquist");
         }
         for j in 1..=order {
+            if period == 2. * j as f64 {
+                columns.push(
+                    (start..start + len)
+                        .map(|t| if t % 2 == 0 { 1. } else { -1. })
+                        .collect(),
+                );
+                continue;
+            }
             let omega = std::f64::consts::TAU * j as f64 / period;
             columns.push(
                 (start..start + len)
@@ -126,6 +134,9 @@ impl Prophet {
         };
         let x = design(self, 0, n, n, holidays)?;
         let target: Vec<_> = y.iter().map(|v| (v - offset) / scale).collect();
+        if target.iter().any(|x| !x.is_finite()) {
+            return Err("scaled target overflow");
+        }
         let mut b = vec![0.; x.len()];
         let k = 2 + self.changepoints.len();
         let logit = |p: f64| match self.growth {
@@ -161,11 +172,17 @@ impl Prophet {
                     dot += v * err[i];
                     norm += v * v;
                 }
+                if !dot.is_finite() || !(norm + l2).is_finite() {
+                    return Err("feature overflow");
+                }
                 if norm + l2 <= f64::EPSILON {
                     continue;
                 }
                 let z = dot + norm * b[j];
                 let mut delta = z.signum() * (z.abs() - l1).max(0.) / (norm + l2) - b[j];
+                if !delta.is_finite() {
+                    return Err("nonfinite coordinate step");
+                }
                 if j < k && matches!(self.growth, Growth::Logistic { .. }) {
                     while delta.abs() > 1e-12 {
                         let mut change = l1 * ((b[j] + delta).abs() - b[j].abs());
@@ -201,7 +218,7 @@ impl Prophet {
                 break;
             }
         }
-        if b.iter().chain(&err).any(|v| !v.is_finite()) {
+        if b.iter().any(|v| !v.is_finite()) || err.iter().any(|v| !(v * scale).is_finite()) {
             return Err("fit diverged");
         }
         Ok(Fit {
@@ -252,18 +269,23 @@ impl Fit {
         )
     }
     pub fn forecast(&self, h: usize, holidays: &[Vec<f64>]) -> Result<Vec<f64>> {
-        if self.holidays != holidays.len() || self.n.checked_add(h).is_none() {
+        if h == 0 || self.holidays != holidays.len() || self.n.checked_add(h).is_none() {
             return Err("invalid horizon or holiday count");
         }
         let x = design(&self.spec, self.n, h, self.n, holidays)?;
         let k = self.spec.changepoints.len() + 2;
-        Ok((0..h)
+        (0..h)
             .map(|i| {
                 let dot = |r: std::ops::Range<usize>| {
                     r.map(|j| self.coefficients[j] * x[j][i]).sum::<f64>()
                 };
-                self.offset + self.scale * (trend(self.spec.growth, dot(0..k)).0 + dot(k..x.len()))
+                let value = self.offset
+                    + self.scale * (trend(self.spec.growth, dot(0..k)).0 + dot(k..x.len()));
+                value
+                    .is_finite()
+                    .then_some(value)
+                    .ok_or("nonfinite Prophet forecast")
             })
-            .collect())
+            .collect()
     }
 }

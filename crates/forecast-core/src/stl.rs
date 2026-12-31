@@ -12,7 +12,7 @@ fn local(y: &[f64], weights: &[f64], at: isize, width: usize) -> f64 {
     let radius = (at
         .abs_diff(start as isize)
         .max(at.abs_diff((start + k - 1) as isize)) as f64
-        + (width - k) as f64 * 0.5)
+        + ((width - k) / 2) as f64)
         .max(1.);
     let mut a = 0.;
     let mut b = 0.;
@@ -21,7 +21,13 @@ fn local(y: &[f64], weights: &[f64], at: isize, width: usize) -> f64 {
     let mut e = 0.;
     for (j, &value) in y.iter().enumerate().skip(start).take(k) {
         let x = (j as isize - at) as f64 / radius;
-        let w = (1. - x.abs().powi(3)).max(0.).powi(3) * weights.get(j).copied().unwrap_or(1.);
+        let w = if x.abs() > 0.999 {
+            0.
+        } else if x.abs() <= 0.001 {
+            1.
+        } else {
+            (1. - x.abs().powi(3)).powi(3)
+        } * weights.get(j).copied().unwrap_or(1.);
         a += w;
         b += w * x;
         c += w * x * x;
@@ -36,22 +42,19 @@ fn local(y: &[f64], weights: &[f64], at: isize, width: usize) -> f64 {
         };
     }
     let det = a * c - b * b;
-    if det > 1e-12 * a * a {
+    if det > (0.001 * (y.len() - 1) as f64 * a / radius).powi(2) {
         (c * d - b * e) / det
     } else {
         d / a
     }
 }
-fn moving(y: &[f64], k: usize) -> Vec<f64> {
+fn moving(y: &[f64], k: usize, out: &mut [f64]) {
     let mut s = y[..k - 1].iter().sum::<f64>();
-    (k - 1..y.len())
-        .map(|i| {
-            s += y[i];
-            let v = s / k as f64;
-            s -= y[i + 1 - k];
-            v
-        })
-        .collect()
+    for (j, v) in out.iter_mut().enumerate() {
+        s += y[j + k - 1];
+        *v = s / k as f64;
+        s -= y[j];
+    }
 }
 fn split(y: &[f64], m: usize, width: usize, robust: bool) -> (Vec<f64>, Vec<f64>) {
     let n = y.len();
@@ -61,7 +64,10 @@ fn split(y: &[f64], m: usize, width: usize, robust: bool) -> (Vec<f64>, Vec<f64>
     let mut weights = vec![1.; n];
     let mut ext = vec![0.; n + 2 * m];
     let mut phase = Vec::with_capacity(n / m + 1);
-    let mut w = phase.clone();
+    let mut w = Vec::with_capacity(phase.capacity());
+    let mut first = vec![0.; n + m + 1];
+    let mut second = vec![0.; n + 2];
+    let mut low = vec![0.; n];
     let mut adjusted = trend.clone();
     let rounds = if robust { 15 } else { 0 };
     for outer in 0..=rounds {
@@ -77,9 +83,11 @@ fn split(y: &[f64], m: usize, width: usize, robust: bool) -> (Vec<f64>, Vec<f64>
                     ext[i + j * m] = local(&phase, &w, j as isize - 1, width);
                 }
             }
-            let low = moving(&moving(&moving(&ext, m), m), 3);
+            moving(&ext, m, &mut first);
+            moving(&first, m, &mut second);
+            moving(&second, 3, &mut low);
             for i in 0..n {
-                season[i] = ext[m + i] - local(&low, &[], i as isize, m | 1);
+                season[i] = ext[m + i] - local(&low, &[], i as isize, (m + 1) | 1);
                 adjusted[i] = y[i] - season[i];
             }
             for (i, v) in trend.iter_mut().enumerate() {
@@ -92,14 +100,23 @@ fn split(y: &[f64], m: usize, width: usize, robust: bool) -> (Vec<f64>, Vec<f64>
         for i in 0..n {
             weights[i] = (adjusted[i] - trend[i]).abs();
         }
-        let mut sorted = weights.clone();
-        sorted.sort_unstable_by(f64::total_cmp);
-        let scale = 3. * (sorted[n / 2] + sorted[(n - 1) / 2]);
-        if scale == 0. {
-            break;
-        }
+        low.copy_from_slice(&weights);
+        let (left, mid, _) = low.select_nth_unstable_by(n / 2, f64::total_cmp);
+        let scale = 3.
+            * (*mid
+                + if n.is_multiple_of(2) {
+                    left.iter().copied().fold(0., f64::max)
+                } else {
+                    *mid
+                });
         for v in &mut weights {
-            *v = (1. - (*v / scale).min(1.).powi(2)).powi(2);
+            *v = if *v <= 0.001 * scale || scale == 0. {
+                1.
+            } else if *v > 0.999 * scale {
+                0.
+            } else {
+                (1. - (*v / scale).powi(2)).powi(2)
+            };
         }
     }
     (season, trend)

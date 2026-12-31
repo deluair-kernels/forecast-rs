@@ -87,6 +87,9 @@ impl Tbats {
     }
     /// Back-transformed conditional medians.
     pub fn forecast(&self, h: usize) -> Result<Vec<f64>> {
+        if h == 0 {
+            return Err("empty horizon");
+        }
         let mut state = self.state.clone();
         (0..h)
             .map(|_| self.inverse(state.step(&self.params, None, 0.).0))
@@ -115,6 +118,9 @@ impl Tbats {
         if !z.is_finite() || z <= 0. {
             return Err("invalid critical value");
         }
+        if h == 0 {
+            return Err("empty horizon");
+        }
         let mut state = self.state.clone();
         let mut ss = 0.;
         self.impulse(h)
@@ -135,6 +141,9 @@ impl Tbats {
         draws: usize,
         seed: u64,
     ) -> Result<Vec<(f64, f64)>> {
+        if h == 0 {
+            return Err("empty horizon");
+        }
         let mut state = self.state.clone();
         let point: Vec<_> = (0..h)
             .map(|_| state.step(&self.params, None, 0.).0)
@@ -518,23 +527,15 @@ pub fn tbats_with_limit(y: &[f64], periods: &[f64], limit: usize) -> Result<Tbat
         }
     }
     let (mut best, trend) = best.ok_or("TBATS optimization failed")?;
-    let mut candidates = vec![];
+    let lambda = best.lambda;
     for a in 0..=2 {
         for b in 0..=2 {
             if a + b > 0
-                && let Some(m) = data.fit(&best.harmonics, trend, best.lambda, (a, b), false)
+                && let Some(model) = data.fit(&best.harmonics, trend, lambda, (a, b), true)
+                && model.aic < best.aic
             {
-                candidates.push((m.aic, (a, b)));
+                best = model;
             }
-        }
-    }
-    candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let lambda = best.lambda;
-    for (_, order) in candidates.into_iter().take(3) {
-        if let Some(m) = data.fit(&best.harmonics, trend, lambda, order, true)
-            && m.aic < best.aic
-        {
-            best = m
         }
     }
     Ok(best)
